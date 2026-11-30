@@ -507,7 +507,7 @@ function initScene() {
   camera.position.set(0, 1, 3);
 
   renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
-  renderer.setPixelRatio(1);
+  renderer.setPixelRatio(window.devicePixelRatio || 1); // sharp on HiDPI displays
   renderer.setSize(wrap.clientWidth, wrap.clientHeight);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -678,6 +678,9 @@ const textureLoader = new THREE.TextureLoader();
 function onModelLoaded(object, sizeKb, formatLabel) {
   if (currentObject) root.remove(currentObject);
   currentObject = object;
+  // Anisotropic filtering keeps the texture sharp on surfaces seen at a grazing angle.
+  const maxAniso = renderer.capabilities.getMaxAnisotropy();
+  object.traverse((c) => { if (c.material && c.material.map) c.material.map.anisotropy = maxAniso; });
   root.clear();
   root.add(currentObject);
   applyOpacity(currentOpacity);
