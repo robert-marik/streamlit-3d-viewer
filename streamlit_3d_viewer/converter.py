@@ -15,7 +15,10 @@ original OBJ+MTL+texture) binary GLB is produced.
 
 from __future__ import annotations
 
+import io
+import json
 import shutil
+import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -234,6 +237,7 @@ def obj_to_model(
     # Pick the texture: explicit override wins, otherwise whatever was
     # already attached to the mesh (typically from the OBJ's MTL).
     final_image = None
+    texture_blob = None
     if texture_path is not None:
         raw = Image.open(texture_path)
         source_format = raw.format  # e.g. "JPEG" — capture before .convert() wipes it
@@ -253,9 +257,12 @@ def obj_to_model(
         # inflate a compressed photo texture by 5-10x. Re-apply it after
         # any operation that might have cleared it.
         final_image.format = source_format
+        original_size = getattr(final_image, "size", None)
         if max_texture_size and hasattr(final_image, "thumbnail"):
             final_image.thumbnail((max_texture_size, max_texture_size), Image.LANCZOS)
             final_image.format = source_format
+        texture_blob = _texture_blob(texture_path, raw if texture_path is not None else None,
+                                     final_image, source_format, original_size)
         if original_uv is None:
             raise ValueError("The mesh has no UV coordinates — the texture cannot be mapped.")
         # Explicitly non-metallic/diffuse material: trimesh/OBJ materials
@@ -291,8 +298,68 @@ def obj_to_model(
         "faces_before": before["faces"],
         "vertices_after": after["vertices"],
         "faces_after": after["faces"],
+        "texture": texture_blob,
     }
     return final_path, extra_files, stats
+
+
+def _texture_blob(texture_path, raw, image, source_format, original_size):
+    """Encoded texture to embed, encoded at most once: the original file bytes
+    when the texture is used unchanged, else one JPEG (quality 95) or PNG.
+    Returns (bytes, mime type) or None for an image that is not a PIL image."""
+    if not hasattr(image, "save"):
+        return None
+    if (raw is not None and image.size == original_size
+            and source_format in ("JPEG", "PNG") and raw.mode in ("RGB", "L")):
+        return Path(texture_path).read_bytes(), f"image/{source_format.lower()}"
+    buf = io.BytesIO()
+    if source_format == "PNG":
+        image.save(buf, format="PNG")
+        return buf.getvalue(), "image/png"
+    image.save(buf, format="JPEG", quality=95)
+    return buf.getvalue(), "image/jpeg"
+
+
+def _replace_glb_image(glb_path, data: bytes, mime: str) -> bool:
+    """Put `data` as the only image of a GLB, so the texture is not re-encoded
+    by trimesh (JPEG quality 75, again on the Draco re-export).
+    Returns False (file unchanged) unless the GLB has exactly one image in its buffer."""
+    glb_path = Path(glb_path)
+    blob = glb_path.read_bytes()
+    magic, version, _ = struct.unpack_from("<4sII", blob, 0)
+    json_len, json_type = struct.unpack_from("<II", blob, 12)
+    if magic != b"glTF" or json_type != 0x4E4F534A:
+        return False
+    tree = json.loads(blob[20:20 + json_len])
+    bin_start = 20 + json_len + 8
+    bin_len = struct.unpack_from("<I", blob, 20 + json_len)[0]
+    old_bin = blob[bin_start:bin_start + bin_len]
+    images = tree.get("images", [])
+    if len(images) != 1 or "bufferView" not in images[0].keys() or len(tree.get("buffers", [])) != 1:
+        return False
+    image_view = images[0]["bufferView"]
+
+    new_bin = bytearray()
+    views = tree["bufferViews"]
+    for i in sorted(range(len(views)), key=lambda i: views[i].get("byteOffset", 0)):
+        view = views[i]
+        start = view.get("byteOffset", 0)
+        chunk = data if i == image_view else old_bin[start:start + view["byteLength"]]
+        new_bin += b"\0" * (-len(new_bin) % 4)
+        view["byteOffset"] = len(new_bin)
+        view["byteLength"] = len(chunk)
+        new_bin += chunk
+    new_bin += b"\0" * (-len(new_bin) % 4)
+    tree["buffers"][0]["byteLength"] = len(new_bin)
+    images[0]["mimeType"] = mime
+
+    js = json.dumps(tree, separators=(",", ":")).encode()
+    js += b" " * (-len(js) % 4)
+    total = 12 + 8 + len(js) + 8 + len(new_bin)
+    glb_path.write_bytes(struct.pack("<4sII", b"glTF", version, total)
+                         + struct.pack("<II", len(js), 0x4E4F534A) + js
+                         + struct.pack("<II", len(new_bin), 0x004E4942) + bytes(new_bin))
+    return True
 
 
 def compress_with_draco(model_path, output_path=None):
@@ -402,6 +469,10 @@ def convert(
     message = "Draco compression not requested."
     if use_draco:
         draco_applied, message = compress_with_draco(final_path)
+
+    # ponytail: only GLB; glTF output keeps trimesh's encoding (JPEG quality 75).
+    if final_path.suffix == ".glb" and stats["texture"] is not None:
+        _replace_glb_image(final_path, *stats["texture"])
 
     size_after = final_path.stat().st_size
 
